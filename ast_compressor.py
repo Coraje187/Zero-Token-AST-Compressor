@@ -1,15 +1,18 @@
 import os
 import sys
 import re
+from datetime import datetime
 
-IGNORE_DIRS = {".git", "node_modules", "dist", "target", "build", "__pycache__", ".tauri", "target-tauri"}
+IGNORE_DIRS = {".git", "node_modules", "dist", "target", "build", "__pycache__", ".tauri", "target-tauri", ".venv", "venv", "env"}
 IGNORE_FILES = {".gitignore", "package-lock.json", "Cargo.lock", "LICENSE"}
+
+CPP_CONTROL_KEYWORDS = {"if", "else", "for", "while", "switch", "catch", "return", "sizeof", "alignof"}
 
 # Regex mappings for different language structures
 LANG_PATTERNS = {
     "py": {
         "class": re.compile(r"^\s*class\s+([a-zA-Z0-9_]+)(?:\s*\((.*?)\))?\s*:"),
-        "function": re.compile(r"^\s*def\s+([a-zA-Z0-9_]+)\s*\((.*?)\)(?:\s*->\s*(.*?))?\s*:"),
+        "function": re.compile(r"^\s*(?:async\s+)?def\s+([a-zA-Z0-9_]+)\s*\((.*?)\)(?:\s*->\s*(.*?))?\s*:"),
         "import": re.compile(r"^\s*(?:import\s+[a-zA-Z0-9_,\*\s]+|from\s+[a-zA-Z0-9_\.\s]+\s+import\s+[a-zA-Z0-9_,\*\s]+)")
     },
     "js": {
@@ -42,17 +45,25 @@ LANG_PATTERNS = {
     "go": {
         "function": re.compile(r"^\s*func\s+(?:\(.*?\)\s+)?([a-zA-Z0-9_]+)\s*\((.*?)\)"),
         "struct_interface": re.compile(r"^\s*type\s+([a-zA-Z0-9_]+)\s+(struct|interface)"),
-        "import": re.compile(r"^\s*import\s+(?:\s*\"|(?:\s*\(.*?\)))")
+        "import": re.compile(r"^\s*import\s+(?:\"|(?:\(.*?\)))")
     },
     "cpp": {
         "class": re.compile(r"^\s*(?:class|struct)\s+([a-zA-Z0-9_]+)"),
-        "function": re.compile(r"^\s*(?:[a-zA-Z0-9_<>]+\s+)+([a-zA-Z0-9_]+)\s*\((.*?)\)(?:\s*const)?\s*\{?"),
+        "function": re.compile(r"^\s*(?:(?:static|inline|virtual|constexpr|extern|const)\s+){0,3}[a-zA-Z_][a-zA-Z0-9_:<>*&]*\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^()]*)\)(?:\s*const)?\s*(?:\{|;)?\s*$"),
         "import": re.compile(r"^\s*#include\s+([<\"].+?[>\"])")
     }
 }
 # Add alias for header files
 LANG_PATTERNS["h"] = LANG_PATTERNS["cpp"]
 LANG_PATTERNS["hpp"] = LANG_PATTERNS["cpp"]
+
+TYPE_TAGS = {
+    "class": "class",
+    "struct_enum": "struct",
+    "interface": "interface",
+    "struct_interface": "struct",
+    "trait": "trait",
+}
 
 def clean_signature(sig):
     # Remove excessive spaces and clean formatting
@@ -70,14 +81,20 @@ def parse_code_file(filepath):
         with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
             for line_num, line in enumerate(f, 1):
                 stripped = line.strip()
-                if not stripped or stripped.startswith("//") or stripped.startswith("#") or stripped.startswith("/*"):
+                if not stripped or stripped.startswith("//") or stripped.startswith("/*"):
+                    continue
+                # Allow C/C++ #include before skipping '#' comments
+                if stripped.startswith("#"):
+                    if ext in ("cpp", "h", "hpp") and "import" in patterns:
+                        match = patterns["import"].match(line)
+                        if match:
+                            lines_summary.append(f"  [imp] {clean_signature(stripped)}")
                     continue
                     
                 # Match imports
                 if "import" in patterns:
                     match = patterns["import"].match(line)
                     if match:
-                        # Compact imports into a single line list
                         lines_summary.append(f"  [imp] {clean_signature(stripped)}")
                         continue
                 
@@ -89,12 +106,17 @@ def parse_code_file(filepath):
                         continue
                 
                 # Match classes / structs / interfaces / traits
+                matched_type = False
                 for type_key in ["class", "struct_enum", "interface", "struct_interface", "trait"]:
                     if type_key in patterns:
                         match = patterns[type_key].match(line)
                         if match:
-                            lines_summary.append(f"  [{type_key[:5]}] {match.group(1)}")
+                            tag = TYPE_TAGS.get(type_key, type_key)
+                            lines_summary.append(f"  [{tag}] {match.group(1)}")
+                            matched_type = True
                             break
+                if matched_type:
+                    continue
                             
                 # Match functions
                 for fn_key in ["function", "arrow_fn"]:
@@ -102,21 +124,22 @@ def parse_code_file(filepath):
                         match = patterns[fn_key].match(line)
                         if match:
                             name = match.group(1)
+                            if ext in ("cpp", "h", "hpp") and name in CPP_CONTROL_KEYWORDS:
+                                break
                             params = clean_signature(match.group(2))
-                            # Truncate params if too long to save space
                             if len(params) > 50:
                                 params = params[:47] + "..."
                             ret = f" -> {match.group(3).strip()}" if len(match.groups()) >= 3 and match.group(3) else ""
                             lines_summary.append(f"  [fn] {name}({params}){ret}")
                             break
     except Exception as e:
-        return f"  [ERROR] Failed to parse file: {e}"
+        return [f"  [ERROR] Failed to parse file: {e}"]
         
     return lines_summary
 
 def compress_codebase(root_path):
     output_lines = []
-    output_lines.append(f"=== CODEBASE SUMMARIZED FOR LLM ===")
+    output_lines.append("=== CODEBASE SUMMARIZED FOR LLM ===")
     output_lines.append(f"Directory Root: {os.path.basename(os.path.abspath(root_path))}")
     output_lines.append(f"Generated at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     output_lines.append("=" * 40 + "\n")
@@ -134,27 +157,26 @@ def compress_codebase(root_path):
                 
             total_files += 1
             file_path = os.path.join(root, file)
+            if os.path.islink(file_path):
+                continue
             rel_path = os.path.relpath(file_path, root_path)
             
             # Run language structural parser
             summary = parse_code_file(file_path)
             if summary is not None:
                 parsed_files += 1
-                # Format: File path header
                 output_lines.append(f"--- File: {rel_path.replace(os.sep, '/')} ---")
                 if summary:
                     output_lines.extend(summary)
                 else:
                     output_lines.append("  (empty or no API signatures found)")
-                output_lines.append("") # Spacer line
+                output_lines.append("")
                 
-    output_lines.append(f"=== Summary ===")
+    output_lines.append("=== Summary ===")
     output_lines.append(f"Total files found: {total_files}")
     output_lines.append(f"Files structurally parsed: {parsed_files}")
     
     return "\n".join(output_lines)
-
-from datetime import datetime
 
 def main():
     if len(sys.argv) < 2:

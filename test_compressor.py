@@ -104,7 +104,7 @@ def run_tests():
         
         # Check Rust extractions
         assert "specs.rs" in summary, "Rust file not parsed"
-        assert "[struc] SystemSpecs" in summary, "Rust struct not extracted"
+        assert "[struct] SystemSpecs" in summary, "Rust struct not extracted"
         assert "[fn] get_specs(verbose: bool) -> SystemSpecs" in summary, "Rust function not extracted"
         assert "[mod] pub mod parser;" in summary, "Rust mod not extracted"
         
